@@ -309,4 +309,30 @@ setup
 "$helper" pin Brave speakers $'Spea\nkers\tX' >/dev/null
 expect "pin flattens newlines and tabs in the label" $'Brave\tspeakers\tSpea kers X' "$("$helper" list-pins)"
 
+setup
+# Apps choose their own names: a tab or newline in one must not split or shift
+# the records other streams and pins are read from.
+cat >"$FIX/inputs.json" <<'JSON'
+[{"index":20,"sink":2,"corked":false,"properties":{"object.id":"80","application.name":"Evil\tApp\nBrave"}},
+ {"index":10,"sink":2,"corked":false,"properties":{"object.id":"60","application.name":"Brave"}}]
+JSON
+expect "list-streams flattens tabs and newlines in app names" \
+  $'80\theadset\t\tEvil App Brave\t0\n60\theadset\t\tBrave\t0' "$("$helper" list-streams)"
+"$helper" pin Brave speakers "Speakers" >/dev/null
+expect "a multi-line app name does not take another app's pin" "speakers " "$(target_of 60) $(target_of 80)"
+"$helper" pin $'Evil\tApp\nBrave' headset "Headset" >/dev/null
+expect "pin flattens tabs and newlines in the app name" \
+  $'Brave\tspeakers\tSpeakers\nEvil App Brave\theadset\tHeadset' "$("$helper" list-pins)"
+expect "pin routes and marks the flattened app's stream" "headset Evil App Brave|headset" "$(target_of 80) $(marker_of 80)"
+"$helper" unpin $'Evil\tApp\nBrave'
+expect "unpin finds the flattened app's pin and route" $'Brave\tspeakers\tSpeakers|' "$("$helper" list-pins)|$(target_of 80)"
+
+setup
+# Without pactl the on-screen stream id cannot be checked against the app, so
+# pin leaves that stream alone rather than risk routing another app's audio.
+touch "$FIX/fail-pactl"
+"$helper" pin Brave speakers "Speakers" 60
+expect "pin does not adopt the stream when pactl fails" "" "$(target_of 60)$(marker_of 60)"
+expect "but still saves the pin" $'Brave\tspeakers\tSpeakers' "$("$helper" list-pins)"
+
 (( failures == 0 )) && echo "all passed" || { echo "$failures failed"; exit 1; }

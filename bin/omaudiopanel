@@ -138,11 +138,19 @@ pin_route() {
     && timeout 2 pw-metadata "$id" "$pin_marker" "$app|$sink" >/dev/null
 }
 
+# Apps choose their own names, so a tab, newline or CR in one becomes a space
+# before it goes into a tab-separated record or a metadata value. The jq
+# definition does the same for names read from pactl, so the two always agree.
+flatten() {
+  printf '%s' "${1//[$'\t\n\r']/ }"
+}
+jq_flatten='def flatten: gsub("[\t\n\r]"; " ");'
+
 # id<TAB>app for every application playback stream.
 stream_apps() {
   timeout 2 pactl -f json list sink-inputs 2>/dev/null \
-    | jq -r '.[] | select(.properties["object.id"] != null and .properties["application.name"] != null)
-        | "\(.properties["object.id"])\t\(.properties["application.name"])"'
+    | jq -r "$jq_flatten"'.[] | select(.properties["object.id"] != null and .properties["application.name"] != null)
+        | "\(.properties["object.id"])\t\(.properties["application.name"] | flatten)"'
 }
 
 # Route new streams of pinned apps. The pinned output does not need to be
@@ -260,10 +268,10 @@ case $cmd in
     sinks=$(timeout 2 pactl -f json list sinks 2>/dev/null | jq -c 'map({(.index | tostring): .name}) | add // {}')
     [[ -n $sinks ]] || sinks='{}'
     timeout 2 pactl -f json list sink-inputs 2>/dev/null \
-      | jq -r --argjson sinks "$sinks" '.[]
+      | jq -r --argjson sinks "$sinks" "$jq_flatten"'.[]
           | select(.properties["object.id"] != null)
           | [.properties["object.id"], ($sinks[.sink | tostring] // ""),
-             (.properties["application.name"] // ""), (if .corked then "1" else "0" end)]
+             (.properties["application.name"] // "" | flatten), (if .corked then "1" else "0" end)]
           | @tsv' \
       | while IFS=$'\t' read -r id current app paused; do
           routed=$(value_of "$id" "$routes")
@@ -280,8 +288,7 @@ case $cmd in
   pin)
     # pin <app> <sink> <label> [stream-id]: stream-id is the stream the user is
     # looking at; it joins the pin even if it was routed by hand.
-    app=${1:-} sink=${2:-} label=${3:-} stream=${4:-}
-    label=${label//[$'\t\n\r']/ }
+    app=$(flatten "${1:-}") sink=${2:-} label=$(flatten "${3:-}") stream=${4:-}
     [[ -n $app && -n $sink ]] || usage
     mkdir -p "$state_dir"
     [[ -f $pins_file ]] && A=$app awk -F'\t' '$1 != ENVIRON["A"]' "$pins_file" >"$pins_file.tmp" && mv "$pins_file.tmp" "$pins_file"
@@ -297,12 +304,9 @@ case $cmd in
       [[ $(value_of "$id" "$routes") == "$marked_sink" ]] && pin_route "$id" "$app" "$sink"
     done <<<"$markers"
     # The id on screen may meanwhile belong to another app's stream; only adopt
-    # it if it is still this app's (or if pactl cannot say).
-    if [[ -n $stream ]]; then
-      apps=$(stream_apps)
-      if [[ -z $apps || $(value_of "$stream" "$apps") == "$app" ]]; then
-        pin_route "$stream" "$app" "$sink"
-      fi
+    # it if pactl confirms it is still this app's.
+    if [[ -n $stream && $(value_of "$stream" "$(stream_apps)") == "$app" ]]; then
+      pin_route "$stream" "$app" "$sink"
     fi
     apply_pins
     ;;
@@ -311,7 +315,7 @@ case $cmd in
     # Works from the markers alone (they carry the app), so it needs neither
     # pactl nor the pins file, and running it again finishes a reset that
     # failed part way. Only old sink-only markers need pactl for their app.
-    app=${1:-}
+    app=$(flatten "${1:-}")
     [[ -n $app ]] || usage
     # Read the metadata first: if that fails, change nothing, so the pin is
     # still listed and can be removed again from the panel.
